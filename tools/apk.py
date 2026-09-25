@@ -189,6 +189,83 @@ def set_int_attr(data, name, value):
     print(f"  attr {name}: {old} -> {got} ({el})")
 
 
+def strip_elements(data, specs):
+    """Delete whole manifest elements matching `specs`, fixing up only the root chunk size.
+
+    Each AXML element is its own chunk, and its children are separate chunks that follow it. So a
+    START_ELEMENT plus its matching END_ELEMENT can be cut out as one byte range without moving
+    anything another element depends on: attribute offsets are chunk-relative and the string
+    pool is index-based, so strings left unused are harmless. Only the root size changes.
+
+    specs: (element, attr_name, attr_value) tuples. attr_name=None matches on the tag alone.
+    Returns (new_bytes, [description, ...]).
+    """
+    pool = Axml(bytes(data))
+    sstr = pool.s
+
+    chunks = []
+    p = pool.pool_end
+    while p + 8 <= len(data):
+        ct, _chs, csz = struct.unpack_from("<HHI", data, p)
+        if ct == 0 or csz == 0:
+            break
+        tag, attrs = None, []
+        if ct == CT_START_ELEMENT:
+            _ns, tag = struct.unpack_from("<ii", data, p + 16)
+            a_start, a_size, a_count = struct.unpack_from("<HHH", data, p + 24)
+            for i in range(a_count):
+                aoff = p + 16 + a_start + i * a_size
+                an = struct.unpack_from("<i", data, aoff + 4)[0]
+                attrs.append((sstr(an), data[aoff + 15],
+                              struct.unpack_from("<I", data, aoff + 16)[0]))
+        chunks.append((p, ct, csz, tag, attrs))
+        p += csz
+
+    # Pair each START with the END that closes it, so nested children go with it.
+    stack, end_of = [], {}
+    for off, ct, csz, _tag, _attrs in chunks:
+        if ct == CT_START_ELEMENT:
+            stack.append(off)
+        elif ct == CT_END_ELEMENT and stack:
+            end_of[stack.pop()] = off + csz
+
+    def matches(tag_name, attrs):
+        for el, an, av in specs:
+            if tag_name != el:
+                continue
+            if an is None:
+                return True
+            if any(a == an and dt == DT_STRING and sstr(v) == av for a, dt, v in attrs):
+                return True
+        return False
+
+    cuts, removed = [], []
+    for off, ct, csz, tag, attrs in chunks:
+        if ct != CT_START_ELEMENT or tag is None:
+            continue
+        name = sstr(tag)
+        if name and matches(name, attrs) and off in end_of:
+            cuts.append((off, end_of[off]))
+            detail = next((f"{a}={sstr(v)}" for a, _d, v in attrs if a == "name"), "")
+            removed.append(f"<{name} {detail}>".strip())
+
+    if not cuts:
+        return bytes(data), []
+
+    old_size = struct.unpack_from("<I", data, 4)[0]
+    if old_size != len(data):
+        raise ValueError(f"root size {old_size} != file length {len(data)}; refusing to strip")
+
+    out = bytearray()
+    prev = 0
+    for a, b in sorted(cuts):
+        out += data[prev:a]
+        prev = b
+    out += data[prev:]
+    struct.pack_into("<I", out, 4, len(out))
+    return bytes(out), removed
+
+
 # ------------------------------------------------------------------ ZIP
 class ZipPlan:
     """Declarative repack: replacements, deletions, per-entry compression and manifest edits.
@@ -199,9 +276,15 @@ class ZipPlan:
         self.del_ = set()
         self.comp = {}       # entry -> compress_type
         self.attrs = []      # (name, value)
+        self.strip = []      # (element, attr_name, attr_value)
 
     def _manifest(self, zin):
         data = bytearray(zin.read("AndroidManifest.xml"))
+        if self.strip:
+            stripped, removed = strip_elements(bytes(data), self.strip)
+            data = bytearray(stripped)
+            for r in removed:
+                print(f"  strip {r}")
         for name, value in self.attrs:
             set_int_attr(data, name, value)
         return bytes(data)
@@ -218,7 +301,7 @@ class ZipPlan:
             if not os.path.exists(path):
                 raise FileNotFoundError(f"{entry}: host file not found: {path}")
 
-        manifest = self._manifest(zin) if self.attrs else None
+        manifest = self._manifest(zin) if (self.attrs or self.strip) else None
 
         n_add = n_set = 0
         with zipfile.ZipFile(dst, "w") as zout:
