@@ -1,0 +1,8 @@
+.build/
+out/
+keys/
+__pycache__/
+*.apk
+*.xapk
+*.obb
+*.keystore
