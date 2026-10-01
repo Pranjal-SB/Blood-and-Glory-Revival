@@ -266,6 +266,46 @@ def strip_elements(data, specs):
     return bytes(out), removed
 
 
+def retarget_attr(data, element, attr_name, from_value, to_value):
+    """Point a string attribute at a different string that is already in the pool.
+
+    The pool itself is untouched, so no offsets shift. The target is picked by its current
+    value rather than its position, so this still works after strip_elements moved things.
+    Returns (ok, description).
+    """
+    pool = Axml(bytes(data))
+    strings = pool.strings
+    if to_value not in strings:
+        raise KeyError(f"{to_value!r} is not in the string pool")
+    to_idx = strings.index(to_value)
+
+    p = pool.pool_end
+    while p + 8 <= len(data):
+        ct, _hs, csz = struct.unpack_from("<HHI", data, p)
+        if ct == 0 or csz == 0:
+            break
+        if ct == CT_START_ELEMENT and pool.s(struct.unpack_from("<i", data, p + 20)[0]) == element:
+            a_start, a_size, a_count = struct.unpack_from("<HHH", data, p + 24)
+            for i in range(a_count):
+                aoff = p + 16 + a_start + i * a_size
+                if pool.s(struct.unpack_from("<i", data, aoff + 4)[0]) != attr_name:
+                    continue
+                if data[aoff + 15] != DT_STRING:
+                    continue
+                cur = struct.unpack_from("<I", data, aoff + 16)[0]
+                if pool.s(cur) != from_value:
+                    continue
+                # A string attribute stores its value twice: rawValue and the typed data field.
+                # Android and aapt read rawValue when it is set, so both have to change.
+                raw = struct.unpack_from("<i", data, aoff + 8)[0]
+                struct.pack_into("<I", data, aoff + 16, to_idx)
+                if raw >= 0:
+                    struct.pack_into("<I", data, aoff + 8, to_idx)
+                return True, f"<{element} {attr_name}> {from_value!r} -> {to_value!r}"
+        p += csz
+    return False, f"<{element} {attr_name}={from_value!r}> not found"
+
+
 # ------------------------------------------------------------------ ZIP
 class ZipPlan:
     """Declarative repack: replacements, deletions, per-entry compression and manifest edits.
@@ -277,6 +317,7 @@ class ZipPlan:
         self.comp = {}       # entry -> compress_type
         self.attrs = []      # (name, value)
         self.strip = []      # (element, attr_name, attr_value)
+        self.retarget = []   # (element, attr_name, from_value, to_value)
 
     def _manifest(self, zin):
         data = bytearray(zin.read("AndroidManifest.xml"))
@@ -287,6 +328,13 @@ class ZipPlan:
                 print(f"  strip {r}")
         for name, value in self.attrs:
             set_int_attr(data, name, value)
+        # Retargets go last and select by current value, so they still find their element
+        # after the strip pass has shifted everything.
+        for element, attr_name, from_value, to_value in self.retarget:
+            ok, msg = retarget_attr(data, element, attr_name, from_value, to_value)
+            print(f"  retarget {msg}")
+            if not ok:
+                raise SystemExit(1)
         return bytes(data)
 
     def apply(self, src, dst):
@@ -301,7 +349,7 @@ class ZipPlan:
             if not os.path.exists(path):
                 raise FileNotFoundError(f"{entry}: host file not found: {path}")
 
-        manifest = self._manifest(zin) if (self.attrs or self.strip) else None
+        manifest = self._manifest(zin) if (self.attrs or self.strip or self.retarget) else None
 
         n_add = n_set = 0
         with zipfile.ZipFile(dst, "w") as zout:
