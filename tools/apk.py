@@ -12,6 +12,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 
 DT_INT_DEC, DT_INT_HEX, DT_STRING, DT_BOOLEAN = 0x10, 0x11, 0x03, 0x12
@@ -55,7 +56,10 @@ def parse_args(doc, default_out, version):
     global KEYSTORE, KS_PASS, KS_ALIAS
     p = argparse.ArgumentParser(description=doc.strip().splitlines()[0],
                                 epilog="See README.md for the exact input file this accepts.")
-    p.add_argument("xapk", help="the original APKPure .xapk")
+    p.add_argument("inputs", nargs="*", metavar="FILE",
+                   help="the original .xapk, or its .apk and .obb")
+    p.add_argument("--check", action="store_true",
+                   help="check the tools (and FILE, if given), then exit without building")
     p.add_argument("-o", "--out", default=default_out, help="output APK (default: %(default)s)")
     p.add_argument("--target-sdk", type=int, default=23,
                    help="targetSdkVersion to write (default: 23, the tested value)")
@@ -69,14 +73,111 @@ def parse_args(doc, default_out, version):
     p.add_argument("-s", "--serial", help="adb device serial for --install")
     p.add_argument("--version", action="version", version=f"%(prog)s {version}")
     args = p.parse_args()
+    if not args.inputs and not args.check:
+        p.error("give the .xapk, or the .apk and the .obb")
     KEYSTORE, KS_PASS, KS_ALIAS = os.path.abspath(args.keystore), args.ks_pass, args.ks_alias
     if args.build_tools:
         os.environ["SDK_BT"] = args.build_tools
     args.out = os.path.abspath(args.out)
-    args.xapk = os.path.abspath(args.xapk)
+    args.inputs = [os.path.abspath(i) for i in args.inputs]
     if args.target_sdk != 23:
         print(f"!! targetSdkVersion {args.target_sdk} has not been tested; 23 is.")
     return args
+
+
+# ------------------------------------------------------------------ input
+def resolve_input(inputs, work, apk_sha, obb_sha):
+    """Return (apk, obb) from an .xapk or a loose .apk + .obb. Only the two inner files
+    matter, so they're what gets hash-checked, whichever site they came from."""
+    if len(inputs) == 1:
+        apk_path, obb_path = _unpack_xapk(inputs[0], os.path.join(work, "src"))
+    elif len(inputs) == 2:
+        by_ext = {os.path.splitext(i)[1].lower(): i for i in inputs}
+        if set(by_ext) != {".apk", ".obb"}:
+            raise SystemExit("with two files, give one .apk and one .obb")
+        apk_path, obb_path = by_ext[".apk"], by_ext[".obb"]
+    else:
+        raise SystemExit("give the .xapk, or the .apk and the .obb")
+    for path, want in ((apk_path, apk_sha), (obb_path, obb_sha)):
+        print(f"== checking {os.path.basename(path)}")
+        got = sha256(path)
+        if got != want:
+            raise SystemExit(f"unexpected file: {path}\n  sha256 {got}\n  wanted {want}\n"
+                             "See README.md for the release this build needs.")
+    return apk_path, obb_path
+
+
+def _unpack_xapk(xapk, dest):
+    with zipfile.ZipFile(xapk) as z:
+        out = []
+        for ext in (".apk", ".obb"):
+            found = [n for n in z.namelist() if n.lower().endswith(ext)]
+            if len(found) != 1:
+                raise SystemExit(f"{os.path.basename(xapk)}: expected one {ext} inside, "
+                                 f"found {found}")
+            path = os.path.join(dest, os.path.basename(found[0]))
+            if not os.path.exists(path) or os.path.getsize(path) != z.getinfo(found[0]).file_size:
+                os.makedirs(dest, exist_ok=True)
+                with z.open(found[0]) as fi, open(path, "wb") as fo:
+                    shutil.copyfileobj(fi, fo)
+            out.append(path)
+    return out
+
+
+# ------------------------------------------------------------------ --check
+def check(inputs, apk_sha, obb_sha, extra=()):
+    """Report every prerequisite at once instead of failing on the first one mid-build.
+    `extra` is (name, fn, hint) for game-specific needs. Returns the exit code."""
+    import ilpatch
+    import urllib.request
+
+    def python():
+        if sys.version_info < (3, 8):
+            raise SystemExit(f"found {sys.version.split()[0]}")
+        return sys.version.split()[0]
+
+    def cecil():
+        cached = os.path.join(ROOT, ".build", "ilpatch", "Mono.Cecil.dll")
+        if os.path.exists(cached) and sha256(cached) == ilpatch.CECIL_SHA256:
+            return "cached"
+        urllib.request.urlopen(urllib.request.Request(ilpatch.CECIL_URL, method="HEAD"), timeout=10)
+        return "not cached yet, nuget.org reachable"
+
+    probes = [
+        ("Python 3.8+", python, "https://www.python.org/downloads/"),
+        ("csc.exe (.NET Framework 4)", ilpatch.csc,
+         "part of Windows 10/11. Set CSC if it lives somewhere else"),
+        ("Mono.Cecil", cecil, "the first build downloads it from nuget.org"),
+        ("apksigner", lambda: build_tool("apksigner"),
+         "install Android build-tools (Android Studio, or sdkmanager \"build-tools;35.0.0\"), "
+         "then set ANDROID_HOME or pass --build-tools"),
+        ("Java", _java, "install a JDK 17+ (e.g. https://adoptium.net) and put it on PATH"),
+        *extra,
+    ]
+    if inputs:
+        probes.append(("game files", lambda: resolve_input(
+            inputs, os.path.join(ROOT, ".build"), apk_sha, obb_sha) and "match", ""))
+
+    failed = 0
+    print("== checking prerequisites")
+    for name, fn, hint in probes:
+        try:
+            print(f"   ok       {name}: {fn()}")
+        except (SystemExit, Exception) as e:
+            failed += 1
+            print(f"   MISSING  {name}: {e}" + (f"\n            {hint}" if hint else ""))
+    print("\nready to build" if not failed else f"\n{failed} problem(s)")
+    return 1 if failed else 0
+
+
+def _java():
+    java = shutil.which("java")
+    if not java and os.environ.get("JAVA_HOME"):
+        exe = "java.exe" if os.name == "nt" else "java"
+        java = os.path.join(os.environ["JAVA_HOME"], "bin", exe)
+    if not java or not os.path.exists(java):
+        raise SystemExit("java not on PATH and JAVA_HOME not set")
+    return java
 
 
 def install(apk_path, serial=None):
@@ -107,7 +208,7 @@ def build_tool(name):
             raise SystemExit(f"Android build-tools not found under {sdk}. "
                              "Set ANDROID_HOME or SDK_BT.")
         bt = os.path.join(versions, max(os.listdir(versions), key=_version_key))
-    ext = {"zipalign": ".exe", "aapt": ".exe", "apksigner": ".bat"}[name] if os.name == "nt" else ""
+    ext = {"apksigner": ".bat"}.get(name, ".exe") if os.name == "nt" else ""
     path = os.path.join(bt, name + ext)
     if not os.path.exists(path):
         raise SystemExit(f"missing build tool: {path}")
@@ -130,13 +231,13 @@ def ensure_keystore():
 
 
 def align_and_sign(stage, out):
-    """zipalign + v1/v2 sign + verify. `out` is removed first so a failure never leaves a
+    """Align, v1/v2 sign and verify. `out` is removed first so a failure never leaves a
     stale APK behind that looks like it came from this run."""
     if os.path.exists(out):
         os.remove(out)
     ensure_keystore()
     aligned = stage + ".aligned"
-    run([build_tool("zipalign"), "-f", "-p", "4", stage, aligned])
+    zipalign(stage, aligned)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     run([build_tool("apksigner"), "sign", "--ks", KEYSTORE, "--ks-pass", f"pass:{KS_PASS}",
          "--key-pass", f"pass:{KS_PASS}", "--ks-key-alias", KS_ALIAS,
@@ -146,8 +247,75 @@ def align_and_sign(stage, out):
     print(run([build_tool("apksigner"), "verify", "--verbose", out]).stdout.strip())
 
 
-def badging(apk):
-    return run([build_tool("aapt"), "dump", "badging", apk]).stdout
+def zipalign(src, dst, align=4, page=4096):
+    """Same bytes as `zipalign -p 4` (checked against build-tools 36 on both games): stored
+    entries start on a 4-byte boundary, stored .so files on a page boundary, padded with zeros
+    in the local header's extra field. The central directory only gets the new offsets."""
+    with open(src, "rb") as f:
+        data = f.read()
+    eocd = data.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        raise ValueError(f"{src}: no end of central directory")
+    count, cd_off = struct.unpack_from("<H4xI", data, eocd + 10)
+    out, central = bytearray(), bytearray()
+    p = cd_off
+    for _ in range(count):
+        (sig, flags, method, csize, nlen, xlen, clen, loff) = struct.unpack_from(
+            "<I4xHH8xI4xHHH8xI", data, p)
+        if sig != 0x02014B50:
+            raise ValueError(f"{src}: bad central directory entry")
+        name = data[p + 46:p + 46 + nlen]
+        if flags & 0x08:
+            raise ValueError(f"{name!r}: data descriptors are not supported")
+        l_nlen, l_xlen = struct.unpack_from("<HH", data, loff + 26)
+        hdr_end = loff + 30 + l_nlen + l_xlen
+        header = bytearray(data[loff:hdr_end])
+        pad = 0
+        if method == zipfile.ZIP_STORED:
+            pad = -(len(out) + len(header)) % (page if name.endswith(b".so") else align)
+        struct.pack_into("<H", header, 28, l_xlen + pad)
+        entry = bytearray(data[p:p + 46 + nlen + xlen + clen])
+        struct.pack_into("<I", entry, 42, len(out))
+        out += header + b"\0" * pad + data[hdr_end:hdr_end + csize]
+        central += entry
+        p += 46 + nlen + xlen + clen
+    end = bytearray(data[eocd:])
+    struct.pack_into("<II", end, 12, len(central), len(out))
+    with open(dst, "wb") as f:
+        f.write(out + central + end)
+
+
+def describe(apk_path):
+    """Print and return the manifest facts the builds check, read straight from the binary
+    manifest (no aapt needed)."""
+    with zipfile.ZipFile(apk_path) as z:
+        ax = Axml(z.read("AndroidManifest.xml"))
+    info = {"permissions": [], "components": [], "launcher": None}
+    comp, seen = None, set()
+    for tag, a in ax.elements():
+        name = a.get("name")
+        if tag == "manifest":
+            info.update(package=a.get("package"), version=a.get("versionName"))
+        elif tag == "uses-sdk":
+            info.update(min_sdk=a.get("minSdkVersion"), target_sdk=a.get("targetSdkVersion"))
+        elif tag == "uses-permission":
+            info["permissions"].append(name)
+        elif tag in ("activity", "activity-alias", "service", "receiver", "provider"):
+            info["components"].append((tag, name))
+            comp = name if tag.startswith("activity") else None
+        elif tag == "meta-data":
+            info["components"].append((tag, name))
+        elif tag == "intent-filter":
+            seen = set()
+        elif tag in ("action", "category") and comp:
+            seen.add(name)
+            if {"android.intent.action.MAIN", "android.intent.category.LAUNCHER"} <= seen:
+                info["launcher"] = info["launcher"] or comp
+    print(f"   {info['package']} {info['version']}, minSdk {info.get('min_sdk')}, "
+          f"targetSdk {info.get('target_sdk')}")
+    print(f"   launcher: {info['launcher']}")
+    print(f"   permissions: {', '.join(sorted(set(info['permissions'])))}")
+    return info
 
 
 # ------------------------------------------------------------------ AXML
@@ -209,6 +377,27 @@ class Axml:
                     _ans, an, _arv = struct.unpack_from("<iii", d, aoff)
                     dt, val = struct.unpack_from("<HBBI", d, aoff + 12)[2:]
                     self.attrs[(el, self.s(an))] = (dt, val, aoff + 16)
+            p += csz
+
+    def elements(self):
+        """(tag, {attr: value}) for every element in document order. String attributes come
+        back as str, everything else as int."""
+        d = self.d
+        p = self.pool_end
+        while p + 8 <= len(d):
+            ct, _chs, csz = struct.unpack_from("<HHI", d, p)
+            if ct == 0 or csz == 0:
+                break
+            if ct == CT_START_ELEMENT:
+                nm = struct.unpack_from("<i", d, p + 20)[0]
+                a_start, a_size, a_count = struct.unpack_from("<HHH", d, p + 24)
+                attrs = {}
+                for i in range(a_count):
+                    aoff = p + 16 + a_start + i * a_size
+                    an = struct.unpack_from("<i", d, aoff + 4)[0]
+                    val = struct.unpack_from("<I", d, aoff + 16)[0]
+                    attrs[self.s(an)] = self.s(val) if d[aoff + 15] == DT_STRING else val
+                yield self.s(nm), attrs
             p += csz
 
     def find(self, name):

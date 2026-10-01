@@ -36,8 +36,8 @@ the servers were up. Most of the crashes below come from there.
 
 ## The build, step by step
 
-`tools/build.py` does all of this from the XAPK. The managed patches are in `tools/ilpatch.cs`,
-and the APK/manifest/ELF helpers are in `tools/apk.py`.
+`tools/build.py` does all of this from the XAPK, or from the APK and OBB. The managed patches
+are in `tools/ilpatch.cs`, and the APK/manifest/ELF helpers are in `tools/apk.py`.
 
 ### Native libraries
 

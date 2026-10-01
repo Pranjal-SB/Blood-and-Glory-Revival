@@ -35,20 +35,30 @@ those versions, use `adb install --bypass-low-target-sdk-block`. See the known i
 
 ## Building
 
+Run `python tools/build.py --check` first. It lists whatever is missing, and if you pass your
+game files too, it checks those.
+
 You need:
 
-- Windows. The IL patcher is compiled with the `csc.exe` that ships with .NET Framework 4.
+- Windows. The IL patcher is compiled with the `csc.exe` that comes with Windows (.NET
+  Framework 4).
 - Python 3.8+
-- Android SDK build-tools (`zipalign`, `apksigner`, `aapt`). Found through `ANDROID_HOME`,
-  `ANDROID_SDK_ROOT` or Android Studio's default location. `SDK_BT` overrides it.
+- Android SDK build-tools, for `apksigner`. Found through `ANDROID_HOME`, `ANDROID_SDK_ROOT` or
+  Android Studio's default location. `--build-tools` overrides it.
 - A JDK on `PATH` or in `JAVA_HOME` (apksigner and keytool need it)
 - Internet access on the first build, to fetch Mono.Cecil 0.11.5 from NuGet (hash-checked)
-- The APKPure XAPK `BLOOD & GLORY_1.1.6_APKPure.xapk`, sha256
-  `235f9e5fbc3cedd9d735596058c07144d633c629abb0e971ebd11142346a2030`. The build rejects anything
-  else.
+- The Google Play release of 1.1.6: either APKPure's `BLOOD & GLORY_1.1.6_APKPure.xapk`, or the
+  `.apk` and `.obb` from anywhere else (evozi's APK is the same file, for example). The build
+  checks both:
+
+  | file | sha256 |
+  |---|---|
+  | `com.glu.gladiator.apk` | `d7a0b4db0a4c662210af68ffbc3240bf70e2044ec53db7363686966ef0dc9763` |
+  | `main.116.com.glu.gladiator.obb` | `d4649fdc64bf83083570ca120afd05a94d4a9fb717b36aa37a4148e7efdf5569` |
 
 ```
 python tools/build.py "path\to\BLOOD & GLORY_1.1.6_APKPure.xapk"
+python tools/build.py com.glu.gladiator.apk main.116.com.glu.gladiator.obb
 ```
 
 The result is `out/blood-and-glory-revival.apk`. It's signed with a throwaway key that the first
@@ -58,6 +68,7 @@ Uninstall any other copy of the game first, because the signatures won't match.
 Options (`--help` lists them all):
 
 ```
+--check                 check prerequisites (and game files, if given), don't build
 -o, --out PATH          output APK
 --install [-s SERIAL]   adb install the result when the build finishes
 --clean                 wipe .build/ first

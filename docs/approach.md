@@ -9,7 +9,7 @@ methods stubbed out or rewritten.
 
 The pipeline:
 
-1. Check the input XAPK's hash, then unpack the APK and OBB.
+1. Check the APK's and OBB's hashes (unpacking them from the XAPK if that's what was given).
 2. Patch `Assembly-CSharp.dll` and `Assembly-CSharp-firstpass.dll` with Mono.Cecil, and compare
    the results with known-good hashes.
 3. Copy the 120 bundles from the OBB into `assets/Bundles/` and flip `_bundlesIncluded`.
