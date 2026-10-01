@@ -5,6 +5,7 @@ Everything is edited in place at the byte level. Nothing goes through apktool's 
 because that round trip is lossy (it regenerates resources.arsc and the dex). See
 docs/why-not-apktool.md in the Legend repo for the measurements.
 """
+import argparse
 import hashlib
 import os
 import re
@@ -18,7 +19,8 @@ CT_START_ELEMENT, CT_END_ELEMENT = 0x0102, 0x0103
 FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 
 # Throwaway local signing key. The output is a personal build, never a release artifact, so
-# the password is not a secret. Override with KEYSTORE / KS_PASS / KS_ALIAS if you want your own.
+# the password is not a secret. Override with --keystore/--ks-pass/--ks-alias or the
+# KEYSTORE / KS_PASS / KS_ALIAS environment variables.
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYSTORE = os.environ.get("KEYSTORE", os.path.join(ROOT, "keys", "local.keystore"))
 KS_PASS = os.environ.get("KS_PASS", "revival")
@@ -46,9 +48,52 @@ def sha256(path, chunk=1 << 20):
     return h.hexdigest()
 
 
+# ------------------------------------------------------------------ command line
+def parse_args(doc, default_out, version):
+    """The command line shared by both games' build.py. Signing and tool options are applied
+    here, so the rest of the build just reads the module globals."""
+    global KEYSTORE, KS_PASS, KS_ALIAS
+    p = argparse.ArgumentParser(description=doc.strip().splitlines()[0],
+                                epilog="See README.md for the exact input file this accepts.")
+    p.add_argument("xapk", help="the original APKPure .xapk")
+    p.add_argument("-o", "--out", default=default_out, help="output APK (default: %(default)s)")
+    p.add_argument("--target-sdk", type=int, default=23,
+                   help="targetSdkVersion to write (default: 23, the tested value)")
+    p.add_argument("--keystore", default=KEYSTORE, help="signing keystore, created if missing")
+    p.add_argument("--ks-pass", default=KS_PASS, help="keystore and key password")
+    p.add_argument("--ks-alias", default=KS_ALIAS, help="key alias")
+    p.add_argument("--build-tools", help="Android build-tools directory "
+                   "(default: newest under ANDROID_HOME)")
+    p.add_argument("--clean", action="store_true", help="delete the .build cache first")
+    p.add_argument("--install", action="store_true", help="adb install -r the result")
+    p.add_argument("-s", "--serial", help="adb device serial for --install")
+    p.add_argument("--version", action="version", version=f"%(prog)s {version}")
+    args = p.parse_args()
+    KEYSTORE, KS_PASS, KS_ALIAS = os.path.abspath(args.keystore), args.ks_pass, args.ks_alias
+    if args.build_tools:
+        os.environ["SDK_BT"] = args.build_tools
+    args.out = os.path.abspath(args.out)
+    args.xapk = os.path.abspath(args.xapk)
+    if args.target_sdk != 23:
+        print(f"!! targetSdkVersion {args.target_sdk} has not been tested; 23 is.")
+    return args
+
+
+def install(apk_path, serial=None):
+    adb = shutil.which("adb") or os.path.join(_sdk_root(), "platform-tools", "adb")
+    cmd = [adb] + (["-s", serial] if serial else []) + ["install", "-r", apk_path]
+    print("== installing")
+    print(run(cmd).stdout.strip())
+
+
 # ------------------------------------------------------------------ tools
 def _version_key(v):
     return [int(x) if x.isdigit() else -1 for x in re.split(r"[.\-]", v)]
+
+
+def _sdk_root():
+    return (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+            or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk"))
 
 
 def build_tool(name):
@@ -56,8 +101,7 @@ def build_tool(name):
     ANDROID_SDK_ROOT, then Android Studio's default install location. Newest version is used."""
     bt = os.environ.get("SDK_BT")
     if not bt:
-        sdk = (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-               or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk"))
+        sdk = _sdk_root()
         versions = os.path.join(sdk, "build-tools")
         if not os.path.isdir(versions):
             raise SystemExit(f"Android build-tools not found under {sdk}. "

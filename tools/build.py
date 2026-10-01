@@ -19,6 +19,8 @@ import ilpatch  # noqa: E402
 ROOT = apk.ROOT
 WORK = os.path.join(ROOT, ".build")
 OUT = os.path.join(ROOT, "out", "blood-and-glory-revival.apk")
+VERSION = "1.0.0"
+TARGET_SDK = 23
 
 # The only input this build accepts. Anything else would need its offsets re-checked.
 XAPK_SHA256 = "235f9e5fbc3cedd9d735596058c07144d633c629abb0e971ebd11142346a2030"
@@ -157,15 +159,17 @@ def airship_config(z):
     return entry, path
 
 
-def main(argv):
-    if len(argv) != 1:
-        print(__doc__)
-        return 1
+def main():
+    global OUT, TARGET_SDK
+    args = apk.parse_args(__doc__, OUT, VERSION)
+    OUT, TARGET_SDK = args.out, args.target_sdk
+    if args.clean:
+        shutil.rmtree(WORK, ignore_errors=True)
     if os.path.exists(OUT):
         os.remove(OUT)
     os.makedirs(WORK, exist_ok=True)
 
-    src_apk, obb = unpack_xapk(os.path.abspath(argv[0]))
+    src_apk, obb = unpack_xapk(args.xapk)
     patched = patch_assemblies(src_apk)
     staging, bundles = stage_bundles(obb)
 
@@ -183,7 +187,7 @@ def main(argv):
     for n in bundles:
         plan.set[f"assets/Bundles/{n}"] = os.path.join(staging, n)
         plan.comp[f"assets/Bundles/{n}"] = zipfile.ZIP_STORED   # already LZMA inside
-    plan.attrs.append(("targetSdkVersion", 23))
+    plan.attrs.append(("targetSdkVersion", TARGET_SDK))
     plan.strip += [("uses-permission", "name", p) for p in STRIP_PERMISSIONS]
     plan.strip.append(("permission", "name", "com.glu.gladiator.permission.C2D_MESSAGE"))
     z.close()
@@ -196,8 +200,10 @@ def main(argv):
         if line.startswith(("package:", "sdkVersion", "targetSdkVersion", "native-code")):
             print("   " + line)
     print(f"\n>> {OUT}  ({os.path.getsize(OUT):,} bytes)")
+    if args.install:
+        apk.install(OUT, args.serial)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())
